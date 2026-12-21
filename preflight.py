@@ -51,8 +51,8 @@ def check():
         "ubios-udapi-client",
         "sha256sum",
         "systemd-analyze",
-        "ssh",
-        "sshpass",
+        "curl",
+        "systemd-run",
         "ping",
         "systemctl",
         "ethtool",
@@ -124,6 +124,7 @@ def check():
     for f in ["/dev/mem", "/dev/watchdog1"]:
         require(Path(f).is_char_device(), f)
     for f in [
+        "/run/telus-session/pending",
         "/root/wan25",
         "/root/p10",
         "/run/netns/codex-sfp",

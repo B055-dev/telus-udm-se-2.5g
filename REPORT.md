@@ -41,26 +41,17 @@ The successful experiment kept the existing WAN interface attached and preserved
 
 The helper used privileged physical-memory writes. The profile reinitializes a group of four lanes. Slowing polling does not prevent the driver from accessing that group concurrently. A mismatched board or clock profile could disrupt other interfaces or leave the gateway unresponsive.
 
-## How to verify the actual speed
+## Router-only follow-up
 
-On the tested firmware, the most useful measurement came from the Nokia itself. In an authorized shell on the **Nokia module**, these commands read configuration, live link status and optical registration.
+A previous boot log showed the old monitor detecting a fault and restoring the saved 1G registers. WAN health then remained down until power cycling. The old service could exit successfully without testing internet recovery. The log did not isolate the original trigger. On the next boot a module SSH host-key mismatch prevented the older startup script from running. That separate event explains the missed startup.
 
-```sh
-cd /opt/lantiq/bin
-./onu lanpcg 0
-./onu lanpsg 0
-./onu lanpsg -h
-./onu ploamsg
-```
+A subsequent router-only run applied the profile without a Nokia login. The gateway reported the expected lane clock and receiver lock. Concurrent HTTPS transfers delivered 300,000,000 bytes in 2.039 seconds, about **1,177 Mbps** of payload. The eth9 counter measured about 1,232 Mbps. This independently demonstrated above-gigabit throughput on that setup. The exact module-side speed was unavailable in that run.
 
-| Reading | Interpretation |
-|---|---|
-| `lanpcg 0` → `speed_mode=5` | Configured speed mode. This value was already present at 1 Gbps. |
-| `lanpsg 0` → `link_status=4` | The host link is up at 1 Gbps. |
-| `lanpsg 0` → `link_status=5 phy_duplex=1` | The host link is up at 2.5 Gbps, full duplex. |
-| `ploamsg` → `curr_state=5` | GPON operational state O5. This describes the fiber connection and cannot establish the host speed. |
+The packaged implementation adds a reversible trial, 151-value snapshot, double WAN confirmation, conditional DHCP renewal and a bounded eth9 reset. It is adapted from the private router implementation. The public package has only been exercised in simulation. Its boot and recovery behavior still need hardware validation.
 
-The module's own `lanpsg -h` output defines the speed codes. Check that mapping on other firmware before interpreting a result.
+## How to verify throughput
+
+Use [the optional gateway test](throughput.py) as described in [AGENTS.md](AGENTS.md). Historical Nokia readings in this report came from the original experiment. The current workflow uses gateway measurements alone.
 
 On the **UDM SE**, the following commands show the driver's view and the interface counters. The interface name below is specific to the tested unit.
 

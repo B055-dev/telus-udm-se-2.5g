@@ -94,54 +94,101 @@ def ping():
     )
 
 
-def nokia(speed):
-    with open("ont", "rb") as pw:
-        r = subprocess.run(
-            [
-                "ip",
-                "netns",
-                "exec",
-                "sfp25",
-                "sshpass",
-                "-d",
-                "0",
-                "ssh",
-                "-F",
-                "/dev/null",
-                "-o",
-                "NumberOfPasswordPrompts=1",
-                "-o",
-                "ConnectTimeout=4",
-                "-o",
-                "KexAlgorithms=+diffie-hellman-group14-sha1",
-                "-o",
-                "HostKeyAlgorithms=+ssh-rsa",
-                "-o",
-                "UserKnownHostsFile=/root/sfp25/known_hosts",
-                "-o",
-                "StrictHostKeyChecking=yes",
-                "ONTUSER@192.168.1.10",
-                "/opt/lantiq/bin/onu lanpsg 0",
-            ],
-            stdin=pw,
-            stdout=subprocess.PIPE,
-            timeout=8,
-            check=True,
-        )
-    check(
-        any(
-            {
-                "errorcode=0",
-                "mode=15",
-                "pport=0",
-                "phy_duplex=1",
-                "link_status=" + str(speed),
-            }
-            <= set(line.split())
-            for line in r.stdout.decode().splitlines()
-        )
+import signal
+
+
+def web():
+    for url, code in [
+        ("https://www.google.com/generate_204", b"204"),
+        ("https://www.cloudflare.com/cdn-cgi/trace", b"200"),
+    ]:
+        try:
+            r = subprocess.run(
+                [
+                    "curl",
+                    "-q",
+                    "--noproxy",
+                    "*",
+                    "--interface",
+                    "eth9",
+                    "-4",
+                    "-s",
+                    "--max-time",
+                    "2",
+                    "-o",
+                    "/dev/null",
+                    "-w",
+                    "%{http_code}",
+                    url,
+                ],
+                stdout=subprocess.PIPE,
+                timeout=3,
+            )
+            if r.returncode == 0 and r.stdout == code:
+                return True
+        except subprocess.TimeoutExpired:
+            pass
+    return False
+
+
+def shutdown():
+    return subprocess.run(
+        ["systemctl", "is-system-running"], stdout=subprocess.PIPE, timeout=3
+    ).stdout.strip() in (b"stopping", b"offline")
+
+
+def client():
+    for path in Path("/proc").glob("[0-9]*/cmdline"):
+        try:
+            args = path.read_bytes().split(b"\0")
+            if args[:4] == [
+                b"/usr/bin/busybox-legacy/udhcpc",
+                b"--foreground",
+                b"--interface",
+                b"eth9",
+            ]:
+                return int(path.parent.name)
+        except OSError:
+            pass
+
+
+def renew():
+    pid = client()
+    if pid and client() == pid:
+        print("requesting eth9 DHCP renewal")
+        try:
+            os.kill(pid, signal.SIGUSR1)
+        except ProcessLookupError:
+            pass
+
+
+def cycle():
+    # Arm an independent UP before sending DOWN in case the worker dies.
+    subprocess.run(
+        [
+            "systemd-run",
+            "--on-active=5s",
+            "--timer-property=AccuracySec=1s",
+            "/usr/sbin/ip",
+            "link",
+            "set",
+            "dev",
+            "eth9",
+            "up",
+        ],
+        check=True,
+        timeout=4,
     )
-    print("Nokia confirmed", speed)
+    print("cycling eth9 once")
+    try:
+        subprocess.run(
+            ["ip", "link", "set", "dev", "eth9", "down"], timeout=3, check=True
+        )
+        time.sleep(2)
+    finally:
+        subprocess.run(
+            ["ip", "link", "set", "dev", "eth9", "up"], timeout=3, check=True
+        )
 
 
 def platform_check():
@@ -169,24 +216,74 @@ def wan():
         and (net / "ifindex").read_text() == indexfile.read_text()
         and preflight.route_ok()
         and ping()
+        and web()
     )
 
 
+def synced():
+    return (
+        (net / "carrier").read_text().strip() == "1"
+        and p.l_r(2, "ictl_multi") == 0x10220010
+        and p.g_r("synthready") == 1
+        and p.ser().r(p.GOFF + 0x350) & 0x85 == 0x85
+        and poll.read_text().strip() == "100"
+    )
+
+
+def verified_wan(seconds):
+    end = time.monotonic() + seconds
+    good = 0
+    while time.monotonic() < end:
+        try:
+            good = (
+                good + 1
+                if wan() and (net / "speed").read_text().strip() == "1000"
+                else 0
+            )
+        except (OSError, subprocess.SubprocessError):
+            good = 0
+        if good >= 2 and state() == base and poll.read_text().strip() == "100":
+            return True
+        time.sleep(2)
+    return False
+
+
+def offline():
+    check(
+        (net / "ifindex").read_text() == indexfile.read_text() and state() == base,
+        "WAN identity or clock changed",
+    )
+    return not shutdown() and not ping() and not web()
+
+
+def reconnect():
+    if verified_wan(12):
+        return True
+    if offline():
+        renew()
+    if verified_wan(20):
+        return True
+    if offline():
+        cycle()
+        time.sleep(6)
+        if offline():
+            renew()
+    return verified_wan(42)
+
+
 def recover():
-    # Run only from ExecStopPost, after the writer exits. A successful write
-    # does not establish a working 1G WAN.
     if pending.exists():
         restore()
     if not lock.exists():
         return
     check(not pending.exists() and state() == base, "Clock recovery unverified")
-    time.sleep(6)
-    nokia(4)
-    check(
-        wan() and (net / "speed").read_text().strip() == "1000",
-        "1G WAN did not recover",
-    )
-    print("1G_RECOVERED Nokia=4 WAN=up ifindex=unchanged")
+    if shutdown():
+        print("Shutdown after clock restoration. Next boot requires fresh WAN checks.")
+        if mode == "keep" and os.environ.get("SERVICE_RESULT") == "success":
+            lock.unlink()
+        return
+    check(reconnect(), "1G WAN did not recover")
+    print("1G_RECOVERED route, ping and HTTPS verified twice")
     lock.unlink()
     if (
         mode == "trial"
@@ -198,14 +295,14 @@ def recover():
 
 
 def monitor():
-    last = time.monotonic()
+    last = last_web = time.monotonic()
     while True:
         notify("WATCHDOG=1")
-        good = (
-            (net / "carrier").read_text().strip() == "1"
-            and p.l_r(2, "ictl_multi") == 0x10220010
-            and ping()
-        )
+        good = synced() and (ping() or web())
+        if good and time.monotonic() - last_web >= 60:
+            good = web()
+            if good:
+                last_web = time.monotonic()
         if good:
             last = time.monotonic()
         else:
@@ -251,10 +348,10 @@ def run():
         poll.write_text("100\n")
         time.sleep(6)
         os.write(fd, b".")
-        nokia(5)
+        check(synced() and web(), "receiver or HTTPS failure")
         os.write(fd, b".")
         for i in range(3):
-            check(ping() and (net / "carrier").read_text().strip() == "1")
+            check(synced() and ping())
             check(
                 state()[1] == 1
                 and state()[-1][2] == 0x10220010
@@ -262,21 +359,16 @@ def run():
             )
             os.write(fd, b".")
             time.sleep(0.6)
-        check(wan(), "WAN lost after transition")
-        os.write(fd, b".")
-        notify("READY=1\nSTATUS=2.5G verified at startup")
-        print("2G5_READY Nokia=5 WAN=up")
-    except BaseException:
-        os.write(fd, b".")
-        if pending.exists():
-            restore()
-        raise
+
     finally:
         os.write(fd, b"V")
         os.close(fd)
+    check(synced() and wan(), "WAN lost after transition")
+    notify("READY=1\nSTATUS=2.5G clock and WAN verified")
+    print("2G5_READY clock=2.5G receiver=locked WAN=up")
     if mode == "trial":
         time.sleep(3)
-        check(wan(), "trial lost WAN")
+        check(synced() and wan(), "trial lost WAN")
         passed.touch(exist_ok=False)
         print("Trial complete. Returning to 1G.")
         return
@@ -297,29 +389,18 @@ def main(action):
     if action == "prepare-" + mode:
         platform_check()
         preflight.check()
-        for f in ("known_hosts", "ont", "module"):
-            path = Path(f)
-            check(
-                path.is_file()
-                and not path.is_symlink()
-                and path.stat().st_uid == 0
-                and path.stat().st_mode & 0o077 == 0
-            )
-        check(Path("module").read_text().strip() == "G-010S-A 3FE46541AA")
         if mode == "keep":
             check(
                 verified.read_text() == "trial-and-recovery-passed\n",
                 "Complete a reversible trial first",
             )
-        check(ping())
+        check(ping() and web(), "baseline internet unavailable")
         pending.parent.mkdir(mode=0o700, exist_ok=True)
         with owner.open("x") as f:
             f.write(token)
         if mode == "trial":
             verified.unlink(missing_ok=True)
         passed.unlink(missing_ok=True)
-        subprocess.run(["/bin/sh", "management.sh", "up"], check=True)
-        nokia(4)
     elif action == "cleanup-" + mode:
         if not owner.exists() or owner.read_text() != token:
             return
@@ -332,7 +413,6 @@ def main(action):
         finally:
             if os.environ.get("SERVICE_RESULT") != "success":
                 verified.unlink(missing_ok=True)
-            subprocess.run(["/bin/sh", "management.sh", "down"], check=True)
             owner.unlink()
     elif action == mode:
         check(

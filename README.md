@@ -1,48 +1,45 @@
-# TELUS GPON at 2.5G on the UDM SE with a Nokia G-010S-A
+# TELUS 2.5G on UDM SE with a Nokia G-010S-A
 
-**Experimental · One original installation · No hardware changes**
+Use the TELUS GPON stick directly in SFP+ port 10. **Only the UDM SE needs SSH access.** The software changes the gateway clock, checks receiver lock and tests the WAN. It never signs in to the Nokia, stores a module password or changes GPON settings.
 
-The original gateway received **525 MB in 3.26 seconds** with the Nokia directly in port 10. The ONT reported a 2.5 Gbps host link and the transfer averaged 1.29 Gbps. UniFi continued to show 1 Gbps. [Read the measurements and limitations](REPORT.md).
+One router-only test transferred 300 MB in 2.039 seconds, averaging **1.18 Gbps**. UniFi can still display 1 Gbps. The [field report](REPORT.md) explains the original measurements and outage.
 
 > [!WARNING]
-> A later internet outage required a manual power cycle. The cause is unresolved. These scripts use privileged hardware writes to reset a four-lane SerDes group. A failed attempt can interrupt the WAN or hang the gateway. Have a current backup and someone on site who can recover the router. The revised package has only been tested in simulation. No one has established that it can guarantee recovery within 30 seconds.
+> Experimental hardware writes via /dev/mem reset a four-lane SerDes group. They can interrupt the WAN or hang the gateway. One previous outage required power cycling. This packaged version has passed offline simulations only. Use a backup, an independent local LAN connection and someone on site who can recover the gateway. Recovery cannot be guaranteed.
 
-## Give this repository to an AI agent
+## Paste into your AI agent
 
-Paste the GitHub URL and this prompt into a terminal-capable agent. A chat assistant without access to your local network can explain the steps but cannot operate the gateway.
+Use a terminal-capable agent with local access to the gateway. Replace the SSH alias if needed. A browser-only assistant can review the project and guide you through the steps.
 
-> Read README.md, AGENTS.md and REPORT.md at this repository. Review the code and run the offline tests first. Use my authorized local SSH connection for read-only compatibility checks. Stop on any mismatch or existing experiment. Explain the risks and get my approval before staging, storing a credential or changing port 10. Run the self-reverting trial first. Verify Nokia status 5 and a working return to status 4. Only after I approve, start monitored 2.5G. Leave boot activation off unless I request it. Never ask for secrets in chat.
+> Help me set up https://github.com/B055-dev/telus-udm-se-2.5g on my UDM SE. Read AGENTS.md, README.md and REPORT.md. Use only my authorized gateway SSH alias udm-se. Never access the Nokia management interface. Review the code, run offline tests and perform read-only checks first. Stop on any mismatch. Explain the risk and confirm my authorization for WAN interruption before installing and running the self-reverting trial. Verify internet recovery from both the gateway and LAN. After a successful trial, help me enable monitored mode, measure throughput and optionally enable boot startup. Do not request passwords in chat.
 
-## What this requires
+## Exact target
 
-- **Gateway** — UDM SE EA2C revision 26, UniFi OS 6.0.19, kernel 4.19.152-ui-alpine and al_eth 3.5.3. Only this configuration is targeted.
-- **Module** — A TELUS-provisioned Nokia G-010S-A, part 3FE46541AA, with TBI autodetect already enabled, a working authorized ONTUSER login and a trusted host key.
-- **Baseline** — Internet already works at 1 Gbps with the stick directly in port 10, link speed on Auto. The scripts do not provision TELUS service or repair an offline ONT.
-- **Recovery** — Local management through a separate LAN connection, root SSH, physical access and a maintenance window. Avoid running from the WAN.
+- UDM SE EA2C revision 26, UniFi OS 6.0.19, kernel 4.19.152-ui-alpine and al_eth 3.5.3.
+- TELUS-provisioned Nokia G-010S-A, part 3FE46541AA, already capable of automatic host-rate detection. The software cannot configure or directly verify that capability.
+- Working IPv4 internet at 1G on port 10 (eth9) set to Auto. A plan above 1 Gbps is needed to demonstrate higher throughput.
+- Clean stock configuration. Existing experiments, including the original private installation, are incompatible. Never install two clock controllers.
 
-The change affects the electrical connection between the Nokia and the gateway. It leaves TELUS credentials, optical power, GPON registration and the module's boot settings alone. It does not add a native 2.5G dropdown.
+## How it works
 
-## Installation and rollback
+Follow [AGENTS.md](AGENTS.md) for the actual commands. A link alone never runs code.
 
-Follow the [step-by-step guide](AGENTS.md) in order. There is no remote one-line installer.
+| Phase | Result |
+|---|---|
+| [Inspect](preflight.py) | Check the supported board, driver, WAN, module part, lane assignment and watchdog |
+| [Stage](stage.sh) | Install reviewed files and inactive systemd units |
+| [Trial](trial.sh) | Try 2.5G, always return to 1G and verify service twice before allowing monitored operation |
+| [Monitor](experimental/boot.py) | Check carrier, receiver lock, clock, ping and periodic HTTPS |
+| [Measure](throughput.py) | Optional 300 MB download bound to eth9 |
+| [Boot](experimental/sfp25.timer) | Optional single attempt about two minutes after startup |
 
-| Phase | What runs | Expected outcome |
-|---|---|---|
-| Inspect | [Simulator](tests/simulate.py), [preflight](preflight.py) and [snapshots](snapshot.sh) | No speed changes |
-| Stage | [stage.sh](stage.sh) | Installs the reviewed files. Starts no clock service. |
-| Test | [trial.sh](trial.sh) | Brief 2.5G test, then automatic return to 1G even on success |
-| Keep | [systemd service](experimental/sfp25@.service) | Requires successful trial and recovery. Monitors the WAN while active. |
-| Boot | [Optional timer](experimental/sfp25.timer) | One attempt about two minutes after boot if explicitly enabled |
+The main process has a 28-second startup timeout. Detected runtime failures trigger rollback after at least 18 seconds since the last healthy sample. HTTPS is checked about once a minute and when ping fails. These intervals do not bound total downtime.
 
-The [supervisor](experimental/boot.py) checks the Nokia over a [temporary network namespace](experimental/management.sh). The [clock helper](experimental/p10.py) applies the profile while leaving the WAN interface attached. Systemd runs the restore handler even if the monitor exits. A persistent marker blocks a fresh start after an interrupted transition or unverified recovery.
+Systemd runs recovery locally even if the SSH session drops. The [helper](experimental/p10.py) restores the 1G profile. The supervisor verifies 151 saved register values, the interface identity, address, route, ping and HTTPS. When both external probes fail it can request DHCP renewal, then cycle only eth9 once with a separate timer to bring it back up. An unverified recovery blocks further attempts. The hardware watchdog can reset the router during a transition.
 
-The original experiment saved 147 register values. This revision adds four receiver polarity values and checks all 151 during restoration. It records loss of the monitored WAN as a failure even when recovery succeeds. The restore check also requires Nokia status 4, an unchanged interface index, the WAN address and route, and a successful external ping before recording recovery.
+## Stop and recover
 
-The main process has a **28-second startup timeout**. While running, persistent ping, carrier or lane-clock failure triggers fallback after about 18–25 seconds under normal scheduling. These times describe when rollback starts. The link can take longer to recover. A hardware watchdog can reset the gateway during the transition. The running monitor depends on a responsive OS.
-
-## If connectivity fails
-
-From a local gateway shell, disable future attempts and stop the installed service. If this installation is absent, leave other services alone.
+On the gateway, for this installation only, run
 
 ```sh
 systemctl disable --now sfp25.timer
@@ -50,8 +47,6 @@ systemctl stop sfp25@keep.service sfp25@trial.service
 journalctl -b -u sfp25@keep.service -u sfp25@trial.service -n 60 --no-pager
 ```
 
-Look for `1G_RECOVERED`, then confirm internet access from a LAN client. A successful stop alone is insufficient. Follow [recovery guidance](AGENTS.md#recovery-and-removal) if the WAN is still down. Never erase the interruption marker to force another attempt.
+Look for `1G_RECOVERED` in the latest run and test from a LAN client. If offline, follow [local recovery](AGENTS.md#recovery-and-removal). Never clear an interruption marker to force a retry.
 
-## Scope and provenance
-
-The package is an adaptation of a private experiment. The [report](REPORT.md) identifies the older Annapurna code used for research. Clock parameters and sequencing were adapted from a local helper. Review their provenance and redistribution rights before publishing or licensing the code. The diagnostic output and issue reports should omit credentials, addresses, serial numbers and subscriber data.
+This independent experiment adapts a private helper. See the [research sources and limitations](REPORT.md). Keep subscriber details, addresses, serial numbers and credentials out of issues.

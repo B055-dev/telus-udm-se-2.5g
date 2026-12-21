@@ -1,6 +1,6 @@
 # Agent and operator guide
 
-Only work on the gateway designated by the owner. A link gives context, not authorization. Respect existing approvals. Confirm any remaining permission for root file installation, the stored ONT secret, hardware writes, downtime and persistent changes. Stop on failed checks. Do not guess passwords, bypass SSH verification, force the link speed, edit GPON settings, replace the driver or modify UniFi software.
+Only work on the gateway designated by the owner. A link gives context, not authorization. Respect existing approvals. Confirm any remaining permission for root file installation, hardware writes, downtime and persistent changes. Stop on failed checks. Never connect to the Nokia, collect a module secret, guess passwords, bypass SSH verification, force the link speed, edit GPON settings, replace the driver or modify UniFi software.
 
 ## 1. Review and simulate on the workstation
 
@@ -30,7 +30,8 @@ ssh -o StrictHostKeyChecking=yes "$GW" 'ip netns list; systemctl list-timers --a
 - Require a successful gateway check and a physically verified Nokia G-010S-A 3FE46541AA. The script also checks the reported part, board revision, Auto mode, port mapping, group ownership, reference clock, stock link, WAN route and watchdog.
 - Check for competing services, scheduled tests, prior experiments and existing management addresses. Inspect any existing boot customizations. Never overwrite, stop or remove them automatically. Do not use this on a gateway already running the earlier private scripts.
 - Verify the owner can reach the gateway locally if the WAN fails and that internet works through port 10. Record the interface index and error counters. Confirm no other active lane shares group 3. At least one of the two WAN ping targets must be reachable.
-- Require an independently verified Nokia SSH host key and an existing authorized login on 192.168.1.10. If either is missing, stop. Do not enroll an unverified key. A previously trusted OpenSSH known_hosts file containing only the module entry is suitable.
+- Confirm the Nokia already supports automatic host-rate detection. The original stick did so without changes. If the module is known to be fixed at 1G, stop. Record unknown firmware behavior as a trial risk. No Nokia management address, login, SSH key, namespace or GPON changes are needed.
+- The gateway sends ICMP to 1.1.1.1 or 8.8.8.8 and validates HTTPS against Google or Cloudflare over eth9. A blocked probe, DNS outage or incorrect clock can prevent operation. Never turn off TLS checks.
 - Report results, interruption risk, the possibility of a watchdog reset and the unresolved outage. Obtain any missing approval before proceeding.
 
 ## 3. Stage reviewed files
@@ -50,32 +51,7 @@ printf 'Private stage directory: %s\n' "$dest"
 
 Staging installs files under `/root/sfp25` and two unit definitions under `/etc/systemd/system`. It reloads systemd without activating the service. A partial failure requires local inspection. The owner should retain the stage path for removal. Do not bypass missing dependencies or overwrite files.
 
-## 4. Provision private files
-
-Copy only the owner's verified Nokia OpenSSH known_hosts entry into `/root/sfp25/known_hosts`. This example expects a local **single-entry** file named by the owner in the variable `NOKIA_HOSTS`, outside the checkout.
-
-```sh
-ssh-keygen -F 192.168.1.10 -f "$NOKIA_HOSTS" >/dev/null &&
-ssh -o StrictHostKeyChecking=yes "$GW" 'umask 077; set -C; cat > /root/sfp25/known_hosts' < "$NOKIA_HOSTS"
-```
-
-After physical verification, the owner can enter the password in a private interactive Bash session on the gateway. Do not record the session or pass the password as a command argument. The service uses a root-only file containing the password in plaintext. Keep it out of backups shared with others.
-
-```bash
-set +x
-umask 077
-cd /root/sfp25 || exit 1
-set -C
-printf '%s\n' 'G-010S-A 3FE46541AA' > module
-read -rs -p 'Nokia password: ' pw && test -n "$pw" && printf '%s\n' "$pw" > ont
-unset pw
-printf '\n'
-chmod 600 module known_hosts ont
-```
-
-The service temporarily adds an isolated macvlan on eth9 with address 192.168.1.2/24. Its SSH options apply only to the ONT session. It opens no dashboard listener and adds no main routing table entry.
-
-## 5. Self-reverting trial
+## 4. Self-reverting trial
 
 Use the private staging directory printed above. On the gateway change into that directory, then run the following only in the approved maintenance window.
 
@@ -86,11 +62,11 @@ systemctl show sfp25@trial.service -p Result -p ActiveState
 sh snapshot.sh udm
 ```
 
-The service checks Nokia status 4, saves the clock state and starts the hardware watchdog. It temporarily changes link polling and applies the clock profile. It requires status 5, an unchanged interface index, WAN probes and a healthy lane. The hardware watchdog is disarmed after transition. Trial mode then exits and systemd restores 1G. Startup and cleanup are local to the gateway even if SSH disconnects.
+The service checks baseline connectivity, saves the clock state and starts the hardware watchdog. It temporarily changes link polling and applies the clock profile. It requires the 2.5G clock and receiver lock, an unchanged interface index, WAN probes and a healthy lane. The hardware watchdog is disarmed after transition. Trial mode then exits and systemd restores 1G. Startup and cleanup are local to the gateway even if SSH disconnects.
 
 Expect **this invocation** to show `2G5_READY`, `saved registers verified`, `1G_RECOVERED` and `TRIAL_VERIFIED`, in order. Require an inactive, successful unit, unchanged interface index, normal 100 ms polling and working internet on a LAN client. The service alone creates `verified`. Do not create or edit it yourself. If any check fails, skip monitored operation and follow recovery below.
 
-## 6. Monitored operation
+## 5. Monitored operation
 
 Only after the owner approves ongoing operation and the trial passes, run on the gateway
 
@@ -100,19 +76,23 @@ systemctl show sfp25@keep.service -p ActiveState -p StatusText
 journalctl -b -u sfp25@keep.service -n 40 --no-pager
 ```
 
-Verify a fresh Nokia reading while the service is active. This checks the module without writing clock registers.
+Test the internet from a LAN client. Record the gateway receive counters and carrier changes with `sh snapshot.sh udm` from the staging directory. The ready message confirms clock, lock and connectivity. The exact module-side speed remains unknown.
+
+With permission to download up to 300 MB, run this optional test from the staging directory on the gateway.
 
 ```sh
-cd /root/sfp25 && python3 -IB -c 'import sys; sys.path.insert(0,"/root/sfp25"); import boot; boot.nokia(5)'
+python3 -IB throughput.py --accept-300MB
 ```
 
-Check WAN traffic and internet from a LAN client. The service's ready message reflects the startup check. The ongoing monitor samples carrier, the lane clock and a ping to either 1.1.1.1 or 8.8.8.8. It does not continuously query the ONT. ICMP filtering or an ISP outage can trigger rollback. If the monitor reports failure, recovery can succeed while the service remains failed. Investigate before retrying.
+Report the measured payload and interface rates separately. Both must exceed 1,010 Mbps to claim above-gigabit throughput. Slow service, rate limiting, congestion or failed transfers can make this inconclusive. Do not claim a full 1.5 Gbps or 2.5 Gbps based on the clock alone. Observe a stable connection beyond the previous 10–15 minute drop window before enabling persistence.
 
-## 7. Optional boot attempt
+The monitor checks clock, receiver and carrier every few seconds, tries HTTPS when ping fails and also checks HTTPS about once a minute. The recovery worker verifies two consecutive WAN samples. After an initial 12-second window, if both ping and HTTPS fail, it can request DHCP renewal from the existing eth9 client. After another 20-second window it can cycle eth9 once, with an independent UP timer, then retry renewal and allow a further 42 seconds for checks. Probe time adds to these windows. Stop timeout is 180 seconds. The service can remain failed even after successful recovery.
+
+## 6. Optional boot attempt
 
 Default is off. Before considering this option, stop monitored mode in a maintenance window, verify 1G recovery and then retest monitored mode. Only with explicit owner authorization run `systemctl enable sfp25.timer` and `systemctl is-enabled sfp25.timer`. Leave off `--now`. Do not reboot for testing without approval.
 
-A timer requests one attempt about two minutes after boot. A late WAN can cause it to skip a boot. The persistent `interrupted` file stays in place throughout active operation and clears only after verified recovery. An abrupt power cut or shutdown that prevents verification can block the next attempt. Never promise unattended recovery. Firmware updates can invalidate or remove the installation.
+A timer requests one attempt about two minutes after boot. A late WAN can cause it to skip a boot. The persistent `interrupted` file stays in place throughout active operation and clears after verified recovery or a clean shutdown with restored clocks. Shutdown skips internet verification and the next boot requires a healthy baseline. A failed service invalidates trial approval. An abrupt power cut or shutdown that prevents verification can block the next attempt. Never promise unattended recovery. Firmware updates can invalidate or remove the installation.
 
 ## Recovery and removal
 
@@ -126,8 +106,8 @@ cat /sys/class/net/eth9/device/link_poll_interval
 ping -I eth9 -c 3 -W 1 1.1.1.1
 ```
 
-Require verified register restoration, Nokia 4, the original WAN interface and route, normal polling and working traffic. A timeout starts recovery and cannot guarantee uptime. The transition resets a shared hardware group. An unresponsive kernel or failed hardware write can require physical recovery.
+Require verified register restoration, the original WAN interface and route, normal polling and working traffic. A timeout starts recovery and cannot guarantee uptime. The transition resets a shared hardware group. An unresponsive kernel or failed hardware write can require physical recovery.
 
 If recovery is unverified, leave future attempts disabled. Preserve the journal, interruption marker and recovery files. Do not restart experiments or manually clear markers. Arrange local recovery with the owner, including a controlled reboot if needed. Keep logs private and remove hostnames, addresses, secrets and subscriber identifiers before sharing extracts.
 
-Only after verified recovery, disabled startup, no active service and explicit removal approval, remove this package's two installed units, its files under `/root/sfp25` including the stored password and the recorded staging directory. Confirm ownership first. Run `systemctl daemon-reload`. Never remove unrelated scripts. Report the actions taken, measured speeds, remaining state and any checks that could not be completed.
+Only after verified recovery, disabled startup, no active service and explicit removal approval, remove this package's two installed units, its files under `/root/sfp25` and the recorded staging directory. Confirm ownership first. Run `systemctl daemon-reload`. Never remove unrelated scripts. Report the actions taken, measured speeds, remaining state and any checks that could not be completed.

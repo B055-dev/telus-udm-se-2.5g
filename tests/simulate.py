@@ -29,7 +29,10 @@ class Simulation(unittest.TestCase):
             mode="trial",
             notify=Mock(),
             ping=Mock(return_value=True),
-            nokia=Mock(),
+            web=Mock(return_value=True),
+            shutdown=Mock(return_value=False),
+            renew=Mock(),
+            cycle=Mock(),
         ).items():
             setattr(b, name, value)
         for name, value in zip(
@@ -56,7 +59,17 @@ class Simulation(unittest.TestCase):
             ctx.start()
             self.addCleanup(ctx.stop)
 
-        replace(p, "ser", Mock(side_effect=AssertionError("hardware access")))
+        self.receiver = Mock()
+        self.receiver.r.return_value = 0x85
+        replace(p, "ser", Mock(return_value=self.receiver))
+        replace(
+            b,
+            "subprocess",
+            Mock(run=Mock(side_effect=AssertionError("unexpected subprocess"))),
+        )
+        import itertools
+
+        replace(b.time, "monotonic", lambda c=itertools.count(): next(c))
         replace(p, "g_r", g.__getitem__)
         replace(p, "g_w", g.__setitem__)
         replace(p, "l_r", lambda i, k: lane[i, k])
@@ -91,18 +104,69 @@ class Simulation(unittest.TestCase):
         self.assertTrue(b.verified.exists())
         self.restored()
 
-    def test_bad_ont(self):
-        b.nokia.side_effect = RuntimeError("wrong link speed")
-        with self.assertRaisesRegex(RuntimeError, "wrong link speed"):
+    def test_receiver_unlocked(self):
+        self.receiver.r.return_value = 0
+        with self.assertRaisesRegex(RuntimeError, "receiver"):
             b.run()
         b.notify.assert_not_called()
-        b.nokia.side_effect = None
         b.recover()
         self.assertFalse(b.verified.exists())
         self.restored()
 
+    def test_renew_before_cycle(self):
+        b.run()
+        b.web.return_value = b.ping.return_value = False
+
+        def online():
+            b.web.return_value = b.ping.return_value = True
+
+        b.renew.side_effect = online
+        b.recover()
+        self.restored()
+        b.renew.assert_called_once()
+        b.cycle.assert_not_called()
+
+    def test_recover_by_cycle(self):
+        b.run()
+        b.web.return_value = b.ping.return_value = False
+
+        def online():
+            b.web.return_value = b.ping.return_value = True
+
+        b.cycle.side_effect = online
+        b.recover()
+        self.restored()
+        b.renew.assert_called_once()
+        b.cycle.assert_called_once()
+
+    def test_outage_persists(self):
+        b.run()
+        b.web.return_value = b.ping.return_value = False
+        with self.assertRaisesRegex(RuntimeError, "did not recover"):
+            b.recover()
+        self.assertTrue(b.lock.exists())
+        self.assertFalse(b.verified.exists())
+        self.assertEqual(b.renew.call_count, 2)
+        b.cycle.assert_called_once()
+
+    def test_shutdown(self):
+        b.run()
+        b.mode = "keep"
+        b.shutdown.return_value = True
+        b.recover()
+        self.restored()
+        b.cycle.assert_not_called()
+
+    def test_consecutive_success(self):
+        b.run()
+        b.web.side_effect = [True, False, True, True]
+        n = b.web.call_count
+        b.recover()
+        self.assertEqual(b.web.call_count - n, 4)
+        self.restored()
+
     def test_no_wan(self):
-        b.ping.side_effect = [True, False, True]
+        b.ping.side_effect = [True, False, True, True]
         with self.assertRaises(RuntimeError):
             b.run()
         b.recover()
@@ -124,10 +188,10 @@ class Simulation(unittest.TestCase):
         self.assertFalse(b.verified.exists())
         self.assertEqual(b.state(), b.base)
 
-    def test_recovery_wrong_ont(self):
+    def test_https_down(self):
         b.run()
-        b.nokia.side_effect = RuntimeError("no ONT")
-        with self.assertRaisesRegex(RuntimeError, "no ONT"):
+        b.web.return_value = False
+        with self.assertRaisesRegex(RuntimeError, "did not recover"):
             b.recover()
         self.assertTrue(b.lock.exists())
         self.assertFalse(b.verified.exists())
@@ -140,11 +204,13 @@ class Simulation(unittest.TestCase):
 
     def test_failure_after_ready(self):
         b.mode = "keep"
+        b.web.side_effect = [True] * 3 + [False] * 5
         with patch.object(
             b.time, "monotonic", side_effect=[0, 4, 8, 12, 16, 20]
         ), patch.object(b, "ping", side_effect=[True] * 5 + [False] * 5):
             with self.assertRaisesRegex(RuntimeError, "WAN_OR_CLOCK_LOST"):
                 b.run()
+        b.web.side_effect = None
         self.assertTrue(b.pending.exists())
         b.recover()
         self.restored()
@@ -183,7 +249,7 @@ class Simulation(unittest.TestCase):
     def test_wrong_index(self):
         b.run()
         (b.net / "ifindex").write_text("99")
-        with self.assertRaisesRegex(RuntimeError, "did not recover"):
+        with self.assertRaisesRegex(RuntimeError, "identity"):
             b.recover()
         self.assertTrue(b.lock.exists())
 
@@ -213,6 +279,29 @@ class Simulation(unittest.TestCase):
             b.recover()
         self.assertTrue(b.lock.exists())
         self.assertFalse(b.verified.exists())
+
+    def test_periodic_https(self):
+        b.run()
+        b.web.return_value = False
+        with patch.object(b.time, "monotonic", side_effect=[0, 4, 4, 65, 65]):
+            with self.assertRaisesRegex(RuntimeError, "WAN_OR_CLOCK_LOST"):
+                b.monitor()
+
+    def test_router_only_lifecycle(self):
+        b.os.environ["NOTIFY_SOCKET"] = "simulated"
+        with patch.object(b, "platform_check"), patch.object(b.preflight, "check"):
+            with self.assertRaises(FileNotFoundError):
+                b.main("prepare-keep")
+            b.main("prepare-trial")
+            b.main("trial")
+            b.main("cleanup-trial")
+            self.restored()
+            self.assertTrue(b.verified.exists())
+            b.main("prepare-keep")
+            b.os.environ["SERVICE_RESULT"] = "timeout"
+            b.main("cleanup-keep")
+            self.assertFalse(b.verified.exists())
+            self.assertFalse(b.owner.exists())
 
     def test_helper(self):
         self.assertIn(
