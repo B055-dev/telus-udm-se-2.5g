@@ -1,0 +1,18 @@
+[Unit]
+Description=Experimental UDM SE Nokia port 10 (%i)
+After=network-online.target
+[Service]
+Type=notify
+NotifyAccess=main
+UMask=0077
+WorkingDirectory=/root/sfp25
+TimeoutStartSec=28
+TimeoutStopSec=38
+WatchdogSec=26
+WatchdogSignal=SIGTERM
+TimeoutAbortSec=2
+LimitCORE=0
+Restart=no
+ExecStartPre=/usr/bin/python3 -IBu /root/sfp25/boot.py prepare-%i
+ExecStart=/usr/bin/python3 -IBu /root/sfp25/boot.py %i
+ExecStopPost=/usr/bin/python3 -IBu /root/sfp25/boot.py cleanup-%i

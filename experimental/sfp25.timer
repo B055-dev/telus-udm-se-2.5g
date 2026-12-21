@@ -1,0 +1,8 @@
+[Unit]
+Description=Single guarded Nokia attempt after boot
+[Timer]
+OnBootSec=2min
+AccuracySec=1s
+Unit=sfp25@keep.service
+[Install]
+WantedBy=timers.target
