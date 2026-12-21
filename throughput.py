@@ -38,8 +38,10 @@ def download(_):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] != ["--accept-300MB"]:
-        sys.exit("Optional download test requires --accept-300MB")
+    options = {"--accept-300MB": (1, 0), "--accept-12GB": (40, 30)}
+    if len(sys.argv) != 2 or sys.argv[1] not in options:
+        sys.exit("Choose --accept-300MB or --accept-12GB for the 30s test")
+    batches, duration = options[sys.argv[1]]
 
     def active():
         subprocess.run(
@@ -51,7 +53,15 @@ if __name__ == "__main__":
     before = int(counter.read_text())
     start = time.monotonic()
     with ThreadPoolExecutor(max_workers=6) as pool:
-        size = sum(pool.map(download, range(6)))
+        size = 0
+        for batch in range(batches):
+            received = sum(pool.map(download, range(6)))
+            size += received
+            if not received:
+                break
+            if time.monotonic() - start >= duration:
+                break
+            active()
     elapsed = time.monotonic() - start
     delta = int(counter.read_text()) - before
     active()
@@ -60,6 +70,8 @@ if __name__ == "__main__":
     print(
         f"{size} bytes over {elapsed:.3f}s, payload {payload:.1f} Mbps, eth9 {wan:.1f} Mbps"
     )
+    if elapsed < duration:
+        sys.exit("Inconclusive. Download cap or request failure before 30 seconds.")
     if min(payload, wan) <= 1010:
         sys.exit("Inconclusive. No proof of throughput above 1 Gbps.")
     print("Observed traffic above 1 Gbps. Exact ONT link rate unavailable.")

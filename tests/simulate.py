@@ -8,7 +8,19 @@ root = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(root / "experimental"), str(root)]
 import boot as b
 
+real_cycle = b.cycle
+real_renew = b.renew
 p = b.p
+if Path(p.__file__).with_name("profiles.json").exists():
+    p.load_profiles()
+else:
+    # Synthetic, in-memory registers only. Never serialized or accepted by the loader.
+    n = 151 - len(
+        {(i, p.PROG["polarity_rx_reg"]) for i in range(4)}
+        | {(row[0], row[1]) for row in p.PROG["common"]}
+    )
+    for name, val in (("sgmii", 1), ("sgmii25", 2)):
+        p.PROG[name]["pma"] = [[4, 1000 + i, val] for i in range(n)]
 
 
 class Simulation(unittest.TestCase):
@@ -81,6 +93,8 @@ class Simulation(unittest.TestCase):
             "os",
             Mock(
                 open=Mock(side_effect=arm),
+                write=Mock(return_value=1),
+                close=Mock(side_effect=lambda fd: (d / "state").write_text("inactive")),
                 O_WRONLY=1,
                 environ={"SERVICE_RESULT": "success", "INVOCATION_ID": "simulation"},
             ),
@@ -206,7 +220,7 @@ class Simulation(unittest.TestCase):
         b.mode = "keep"
         b.web.side_effect = [True] * 3 + [False] * 5
         with patch.object(
-            b.time, "monotonic", side_effect=[0, 4, 8, 12, 16, 20]
+            b.time, "monotonic", side_effect=[0, 4, 4, 8, 8, 12, 12, 16, 16, 20, 20]
         ), patch.object(b, "ping", side_effect=[True] * 5 + [False] * 5):
             with self.assertRaisesRegex(RuntimeError, "WAN_OR_CLOCK_LOST"):
                 b.run()
@@ -280,12 +294,94 @@ class Simulation(unittest.TestCase):
         self.assertTrue(b.lock.exists())
         self.assertFalse(b.verified.exists())
 
-    def test_periodic_https(self):
+    def test_https_alone_does_not_drop_link(self):
         b.run()
         b.web.return_value = False
-        with patch.object(b.time, "monotonic", side_effect=[0, 4, 4, 65, 65]):
-            with self.assertRaisesRegex(RuntimeError, "WAN_OR_CLOCK_LOST"):
+        b.notify.side_effect = [None, StopIteration]
+        with patch.object(b.time, "monotonic", side_effect=[0, 65, 66]):
+            with self.assertRaises(StopIteration):
                 b.monitor()
+        b.web.assert_called()
+
+    def test_all_indirect_access_at_slow_poll(self):
+        read, write = p.pma_r, p.pma_w
+
+        def guard(fn):
+            def checked(*args):
+                self.assertEqual(b.poll.read_text().strip(), "2000")
+                return fn(*args)
+
+            return checked
+
+        with patch.object(p, "pma_r", guard(read)), patch.object(
+            p, "pma_w", guard(write)
+        ):
+            b.run()
+            b.recover()
+        self.restored()
+
+    def test_unstable_snapshot(self):
+        with patch.object(b, "snapshot", side_effect=[self.saved, []] * 3):
+            with self.assertRaisesRegex(RuntimeError, "unstable"):
+                b.run()
+        b.os.open.assert_not_called()
+        self.assertEqual(b.poll.read_text().strip(), "100")
+        b.recover()
+        self.restored()
+
+    def test_restore_recheck(self):
+        b.run()
+        with patch.object(
+            b, "snapshot", side_effect=[[], self.saved, self.saved]
+        ), patch.object(p, "serdes_mode_set", wraps=p.serdes_mode_set) as switch:
+            b.recover()
+            switch.assert_called_once_with("sgmii")
+        self.restored()
+
+    def test_repeated_bad_restore(self):
+        b.run()
+        with patch.object(b, "snapshot", return_value=[]):
+            with self.assertRaisesRegex(RuntimeError, "verification failed"):
+                b.recover()
+        self.assertTrue(b.pending.exists() and b.lock.exists())
+        self.assertEqual(b.poll.read_text().strip(), "100")
+        b.cycle.assert_not_called()
+
+    def test_killed_during_snapshot(self):
+        b.indexfile.write_text("3")
+        b.lock.touch()
+        b.poll.write_text("2000")
+        b.recover()
+        self.restored()
+
+    def test_signal_during_watchdog(self):
+        import signal, os
+
+        calls = []
+        previous = signal.signal(signal.SIGTERM, lambda *_: calls.append("TERM"))
+        try:
+            with b.transition_watchdog():
+                os.kill(os.getpid(), signal.SIGTERM)
+                self.assertFalse(calls)
+            b.os.write.assert_called_once_with(99, b"V")
+            b.os.close.assert_called_once_with(99)
+            self.assertEqual(calls, ["TERM"])
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+
+    def test_disarm_exception_closes_fd(self):
+        b.os.write.side_effect = OSError("disarm")
+        with self.assertRaises(OSError):
+            b.run()
+        b.os.close.assert_called_once_with(99)
+        b.recover()
+        self.restored()
+
+    def test_tampered_profile(self):
+        bad = b.net / "bad.json"
+        bad.write_bytes(b"{}")
+        with self.assertRaises(ValueError):
+            p.load_profiles(bad)
 
     def test_router_only_lifecycle(self):
         b.os.environ["NOTIFY_SOCKET"] = "simulated"
@@ -302,6 +398,29 @@ class Simulation(unittest.TestCase):
             b.main("cleanup-keep")
             self.assertFalse(b.verified.exists())
             self.assertFalse(b.owner.exists())
+
+    def test_cycle_arms_up_before_down(self):
+        b.subprocess.run.side_effect = [None, OSError("down failed"), None]
+        with self.assertRaises(OSError):
+            real_cycle()
+        calls = [c.args[0] for c in b.subprocess.run.call_args_list]
+        self.assertEqual(calls[0][0], "systemd-run")
+        self.assertEqual(
+            [c[-2:] for c in calls], [["eth9", "up"], ["eth9", "down"], ["eth9", "up"]]
+        )
+
+    def test_no_cycle_if_timer_fails(self):
+        b.subprocess.run.side_effect = OSError("timer")
+        with self.assertRaises(OSError):
+            real_cycle()
+        self.assertEqual(b.subprocess.run.call_count, 1)
+
+    def test_renew_target(self):
+        with patch.object(b, "client", side_effect=[123, 124, 123, 123]):
+            real_renew()
+            b.os.kill.assert_not_called()
+            real_renew()
+            b.os.kill.assert_called_once_with(123, b.signal.SIGUSR1)
 
     def test_helper(self):
         self.assertIn(

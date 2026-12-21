@@ -3,7 +3,7 @@
 A TELUS-supplied Nokia G-010S-A connected directly to SFP+ port 10 of a UDM SE established a **2.5 Gbps full-duplex link** to the gateway. During a short download test, the gateway received **525 MB in 3.26 seconds**, averaging **1.29 Gbps**. UniFi continued to display 1 Gbps.
 
 > [!WARNING]
-> **Experimental result from one installation.** A later internet outage required a manual power cycle. The cause is unknown. Automatic recovery worked in controlled tests, but a 30-second timeout did not establish a guarantee of service recovery. The commands on this page are read-only. The separate experimental scripts change gateway hardware state. See [the installation guide](AGENTS.md) before considering them.
+> **Experimental result from one installation.** The only reported power cycle for the outage under review occurred during separate UniFi dashboard integration testing. Logs did not identify the trigger. Automatic recovery worked in controlled tests, but a 30-second timeout did not establish a guarantee of service recovery. The commands on this page are read-only. The separate experimental scripts change gateway hardware state. See [the installation guide](AGENTS.md) before considering them.
 
 ## What was unlocked
 
@@ -43,7 +43,7 @@ The helper used privileged physical-memory writes. The profile reinitializes a g
 
 ## Router-only follow-up
 
-A previous boot log showed the old monitor detecting a fault and restoring the saved 1G registers. WAN health then remained down until power cycling. The old service could exit successfully without testing internet recovery. The log did not isolate the original trigger. On the next boot a module SSH host-key mismatch prevented the older startup script from running. That separate event explains the missed startup.
+During separate dashboard integration testing, a previous boot log showed the old monitor detecting a fault and restoring the saved 1G registers. WAN health then remained down until power cycling. The old service could exit successfully without testing internet recovery. The log did not isolate the original trigger. On the next boot a module SSH host-key mismatch prevented the older startup script from running. That separate event explains the missed startup.
 
 A subsequent router-only run applied the profile without a Nokia login. The gateway reported the expected lane clock and receiver lock. Concurrent HTTPS transfers delivered 300,000,000 bytes in 2.039 seconds, about **1,177 Mbps** of payload. The eth9 counter measured about 1,232 Mbps. This independently demonstrated above-gigabit throughput on that setup. The exact module-side speed was unavailable in that run.
 
@@ -88,8 +88,12 @@ An [older UDM kernel source archive](https://github.com/tusc/wireguard-kmod/blob
 
 ## Reliability and recovery
 
-The original setup had intermittent drops after roughly 10–15 minutes. A controlled rollback restored 1G, and terminating the monitoring service also triggered restoration. Pings were lost during the speed transitions.
+### Recurring drops resolved on the original installation
 
-A later outage required the operator to unplug and reconnect power. There is no synchronized record of the Nokia host state, GPON state and WAN traffic at the moment of that outage. The evidence cannot distinguish an optical fault, loss of host synchronization, a gateway issue or another cause. The earlier drops and later outage may have different causes.
+The owner reports that the 10–15 minute drops stopped once the earlier scripts installed by Claude were removed. The owner has not reported that pattern returning with the standalone host-clock setup. The observation establishes the sequence of events without identifying a specific offending command.
 
-**The demonstrated result is a working 2.5G host link during testing. Long-term stability and unattended recovery remain unverified.**
+### Power cycle during dashboard testing
+
+So far the owner has seen the outage requiring a manual power cycle only while testing integration into the UniFi dashboard. The standalone package contains no dashboard integration. The log records the old rollback and continued WAN failure. It does not identify the initiating fault. The PCI detach experiment listed above was a separate driver test and is also outside this package.
+
+A controlled rollback restored 1G in the earlier private experiment. Pings were lost during speed transitions. These observations do not validate the new public supervisor. See the [test plan](VALIDATION.md) for the remaining work.

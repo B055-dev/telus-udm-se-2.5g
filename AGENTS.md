@@ -16,6 +16,20 @@ python3 -IB tests/simulate.py -v
 
 All tests must pass. They use in-memory register substitutes and temporary files. They do not validate hardware, the actual systemd lifecycle, a cold boot or real internet recovery.
 
+### Prepare local profiles before live work
+
+Read [THIRD_PARTY.md](THIRD_PARTY.md). Confirm authorization to use the vendor material. Without it, stop after synthetic simulation. Use an authorized local archive, or with authorization download the verified reference on the workstation. The download is about 174 MB. Keep the archive outside Git. Do not use the small Git LFS pointer file.
+
+```bash
+set -euo pipefail
+archive=$(mktemp)
+curl --fail --location --proto '=https' --proto-redir '=https' -o "$archive" https://media.githubusercontent.com/media/tusc/wireguard-kmod/main/src/bases/linux-2.4.tar.gz
+python3 -IB prepare.py "$archive"
+python3 -IB tests/simulate.py -v
+```
+
+For an existing authorized copy, set `archive` to its path and run only the last two commands. The preparation tool verifies the archive and the generated data. Require both test runs to pass. Keep `experimental/profiles.json` local except for the private transfer to the authorized gateway below. Never commit it or use simulated data on hardware.
+
 ## 2. Read-only checks on the target
 
 Use the owner's SSH alias for the local root session. The examples use `udm-se`. Require a verified host key. If the owner asked for local preparation only, stop before this section.
@@ -32,7 +46,7 @@ ssh -o StrictHostKeyChecking=yes "$GW" 'ip netns list; systemctl list-timers --a
 - Verify the owner can reach the gateway locally if the WAN fails and that internet works through port 10. Record the interface index and error counters. Confirm no other active lane shares group 3. At least one of the two WAN ping targets must be reachable.
 - Confirm the Nokia already supports automatic host-rate detection. The original stick did so without changes. If the module is known to be fixed at 1G, stop. Record unknown firmware behavior as a trial risk. No Nokia management address, login, SSH key, namespace or GPON changes are needed.
 - The gateway sends ICMP to 1.1.1.1 or 8.8.8.8 and validates HTTPS against Google or Cloudflare over eth9. A blocked probe, DNS outage or incorrect clock can prevent operation. Never turn off TLS checks.
-- Report results, interruption risk, the possibility of a watchdog reset and the unresolved outage. Obtain any missing approval before proceeding.
+- Report results, interruption risk, the possibility of a watchdog reset and the separate dashboard testing incident. Obtain any missing approval before proceeding.
 
 ## 3. Stage reviewed files
 
@@ -44,7 +58,9 @@ test -z "$(git status --porcelain)"
 GW=udm-se
 dest=$(ssh -o StrictHostKeyChecking=yes "$GW" 'umask 077; mktemp -d /root/telus-stage.XXXXXXXX')
 [[ "$dest" =~ ^/root/telus-stage\.[A-Za-z0-9]{8}$ ]]
+test -s experimental/profiles.json
 git archive HEAD | ssh -o StrictHostKeyChecking=yes "$GW" "tar -xf - -C '$dest'"
+ssh -o StrictHostKeyChecking=yes "$GW" "umask 077; set -C; cat > '$dest/experimental/profiles.json'" < experimental/profiles.json
 ssh -o StrictHostKeyChecking=yes "$GW" "cd '$dest' && sha256sum -c SHA256SUMS && sh stage.sh"
 printf 'Private stage directory: %s\n' "$dest"
 ```
@@ -62,7 +78,7 @@ systemctl show sfp25@trial.service -p Result -p ActiveState
 sh snapshot.sh udm
 ```
 
-The service checks baseline connectivity, saves the clock state and starts the hardware watchdog. It temporarily changes link polling and applies the clock profile. It requires the 2.5G clock and receiver lock, an unchanged interface index, WAN probes and a healthy lane. The hardware watchdog is disarmed after transition. Trial mode then exits and systemd restores 1G. Startup and cleanup are local to the gateway even if SSH disconnects.
+The service checks baseline connectivity, slows polling, compares paired snapshots, starts the hardware watchdog and applies the clock profile. It defers SIGTERM and SIGINT while the watchdog is armed. It restores normal polling before WAN tests. Recovery also slows polling while restoring and verifying the registers. It requires the 2.5G clock and receiver lock, an unchanged interface index, WAN probes and a healthy lane. The hardware watchdog is disarmed after transition. Trial mode then exits and systemd restores 1G. Startup and cleanup are local to the gateway even if SSH disconnects.
 
 Expect **this invocation** to show `2G5_READY`, `saved registers verified`, `1G_RECOVERED` and `TRIAL_VERIFIED`, in order. Require an inactive, successful unit, unchanged interface index, normal 100 ms polling and working internet on a LAN client. The service alone creates `verified`. Do not create or edit it yourself. If any check fails, skip monitored operation and follow recovery below.
 
@@ -84,9 +100,11 @@ With permission to download up to 300 MB, run this optional test from the stagin
 python3 -IB throughput.py --accept-300MB
 ```
 
-Report the measured payload and interface rates separately. Both must exceed 1,010 Mbps to claim above-gigabit throughput. Slow service, rate limiting, congestion or failed transfers can make this inconclusive. Do not claim a full 1.5 Gbps or 2.5 Gbps based on the clock alone. Observe a stable connection beyond the previous 10–15 minute drop window before enabling persistence.
+For a sustained measurement obtain separate permission for up to **12 GB of payload plus protocol overhead**. This can saturate the connection. Run `python3 -IB throughput.py --accept-12GB` in the same directory. It stops after the first completed batch reaching 30 seconds, 40 batches or a fully failed batch. A shorter run is inconclusive for sustained throughput. Never run this on boot.
 
-The monitor checks clock, receiver and carrier every few seconds, tries HTTPS when ping fails and also checks HTTPS about once a minute. The recovery worker verifies two consecutive WAN samples. After an initial 12-second window, if both ping and HTTPS fail, it can request DHCP renewal from the existing eth9 client. After another 20-second window it can cycle eth9 once, with an independent UP timer, then retry renewal and allow a further 42 seconds for checks. Probe time adds to these windows. Stop timeout is 180 seconds. The service can remain failed even after successful recovery.
+Report the measured payload and interface rates separately. Both must exceed 1,010 Mbps to claim above-gigabit throughput. Slow service, rate limiting, congestion or failed transfers can make this inconclusive. Do not claim a full 1.5 Gbps or 2.5 Gbps based on the clock alone. Observe stable service before enabling persistence. The owner reports the earlier periodic drops stopped after removing Claude’s scripts. The manual power cycle under review occurred during separate dashboard testing.
+
+The monitor checks clock, receiver and carrier every few seconds, tries HTTPS when ping fails and also checks HTTPS about once a minute. HTTPS failure alone is logged if ping works. The recovery worker verifies two consecutive WAN samples. After an initial 12-second window, if both ping and HTTPS fail, it can request DHCP renewal from the existing eth9 client. After another 20-second window it can cycle eth9 once, with an independent UP timer, then retry renewal and allow a further 42 seconds for checks. Probe time adds to these windows. Stop timeout is 180 seconds. The service can remain failed even after successful recovery.
 
 ## 6. Optional boot attempt
 

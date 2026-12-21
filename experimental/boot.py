@@ -1,4 +1,5 @@
 import os, sys, time, json, subprocess
+from contextlib import contextmanager
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -39,14 +40,41 @@ def state():
     ]
 
 
-base = [0x11F0, 1, 0, 1, [0, 0, 3, 0], [0x10110010] * 4]
+base = [p.GROUP_RUN, 1, 0, 1, [0, 0, 3, 0], [p.CLOCK_1G] * 4]
+
+
+def normal_poll():
+    poll.write_text("100\n")
+    check(poll.read_text().strip() == "100", "polling restoration failed")
+
+
+@contextmanager
+def slow_poll():
+    # Reduces overlap with the kernel, but cannot exclude driver access.
+    try:
+        poll.write_text("2000\n")
+        check(poll.read_text().strip() == "2000", "polling did not slow")
+        time.sleep(0.6)
+        yield
+    finally:
+        normal_poll()
+
+
+def stable_snapshot():
+    for attempt in range(3):
+        a = snapshot()
+        if len(a) == 151 and a == snapshot():
+            return a
+        print("SNAPSHOT_UNSTABLE", attempt + 1)
+        time.sleep(0.05)
+    raise RuntimeError("unstable register snapshot")
 
 
 def restore():
     if not pending.exists():
         return
-    saved = json.loads(pending.read_text())
-    try:
+    with slow_poll():
+        saved = json.loads(pending.read_text())
         check(
             [(i, b) for i, b, v in saved] == locations()
             and all(type(v) is int and 0 <= v <= 255 for i, b, v in saved),
@@ -61,11 +89,15 @@ def restore():
         for i, b, v in saved:
             if p.pma_r(i, b) != v:
                 p.pma_w(i, b, v)
-    finally:
-        poll.write_text("100\n")
-    time.sleep(0.3)
-    print("restore", state(), poll.read_text().strip())
-    check(state() == base and snapshot() == saved and poll.read_text().strip() == "100")
+        # Re-read transient mismatches without blindly repeating a hardware reset.
+        for attempt in range(3):
+            time.sleep(0.15)
+            if state() == base and snapshot() == saved and snapshot() == saved:
+                break
+            print("RESTORE_RECHECK", attempt + 1)
+        else:
+            raise RuntimeError("1G register verification failed")
+    check(state() == base, "clock changed after restoring polling")
     pending.unlink()
     print("saved registers verified")
 
@@ -126,8 +158,16 @@ def web():
             )
             if r.returncode == 0 and r.stdout == code:
                 return True
+            category = {
+                6: "DNS",
+                7: "connect",
+                28: "timeout",
+                35: "TLS",
+                60: "certificate",
+            }.get(r.returncode, "HTTP/transport")
+            print("HTTPS_PROBE_FAILED", category, r.returncode, r.stdout[:3])
         except subprocess.TimeoutExpired:
-            pass
+            print("HTTPS_PROBE_TIMEOUT")
     return False
 
 
@@ -201,7 +241,7 @@ def platform_check():
     check("DRIVER=al_eth" in (net / "device/uevent").read_text())
     check(
         hashlib.sha256(Path("p10.py").read_bytes()).hexdigest()
-        == "a753dd949dccd093f26e5adee8a85737ba794b0a3ac5bf4cc81fa568f550a9c0"
+        == "e2703765d2416626d519f80cbbd3adf3f51d8a9463dc733db06f7f8db49c07b5"
     )
 
 
@@ -220,12 +260,17 @@ def wan():
     )
 
 
+# Group lane window + lane 2 stride + OCTL_MULTI output status.
+RX_STATUS = 0x200 + 2 * 0x80 + 0x50
+RX_REQUIRED = (1 << 0) | (1 << 2) | (1 << 7)  # CDR lock, ready, signal detect
+
+
 def synced():
     return (
         (net / "carrier").read_text().strip() == "1"
-        and p.l_r(2, "ictl_multi") == 0x10220010
+        and p.l_r(2, "ictl_multi") == p.CLOCK_2G5
         and p.g_r("synthready") == 1
-        and p.ser().r(p.GOFF + 0x350) & 0x85 == 0x85
+        and p.ser().r(p.GOFF + RX_STATUS) & RX_REQUIRED == RX_REQUIRED
         and poll.read_text().strip() == "100"
     )
 
@@ -274,6 +319,9 @@ def reconnect():
 def recover():
     if pending.exists():
         restore()
+    elif lock.exists() and poll.read_text().strip() == "2000":
+        # Killed while collecting the baseline, before publication of pending.
+        normal_poll()
     if not lock.exists():
         return
     check(not pending.exists() and state() == base, "Clock recovery unverified")
@@ -298,19 +346,59 @@ def monitor():
     last = last_web = time.monotonic()
     while True:
         notify("WATCHDOG=1")
-        good = synced() and (ping() or web())
-        if good and time.monotonic() - last_web >= 60:
-            good = web()
-            if good:
-                last_web = time.monotonic()
-        if good:
+        link = synced()
+        icmp = link and ping()
+        now = time.monotonic()
+        https = None
+        if link and (not icmp or now - last_web >= 60):
+            https = web()
+            last_web = now
+            if not https and icmp:
+                print("HTTPS_DEGRADED ping still works")
+        if link and (icmp or https):
             last = time.monotonic()
         else:
             elapsed = time.monotonic() - last
-            print("WAN_CHECK_FAILED seconds_since_good", round(elapsed, 1))
+            print(
+                "WAN_CHECK_FAILED",
+                round(elapsed, 1),
+                "carrier",
+                (net / "carrier").read_text().strip(),
+                "clock",
+                hex(p.l_r(2, "ictl_multi")),
+                "receiver",
+                hex(p.ser().r(p.GOFF + RX_STATUS)),
+                "ping",
+                icmp,
+                "https",
+                https,
+            )
             if elapsed >= 18:
                 raise RuntimeError("WAN_OR_CLOCK_LOST initiating fallback")
         time.sleep(4)
+
+
+@contextmanager
+def transition_watchdog():
+    # Defer TERM until the descriptor has been magic-closed. A stuck
+    # process still gets hardware reset protection. No network calls here.
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT})
+    try:
+        fd = os.open("/dev/watchdog1", os.O_WRONLY)
+        try:
+            check((wd / "state").read_text().strip() == "active", "watchdog not armed")
+            yield
+        finally:
+            try:
+                check(os.write(fd, b"V") == 1, "watchdog disarm write failed")
+            finally:
+                os.close(fd)
+            check(
+                (wd / "state").read_text().strip() == "inactive",
+                "watchdog still active",
+            )
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
 
 
 def run():
@@ -330,39 +418,22 @@ def run():
     )
     indexfile.write_text((net / "ifindex").read_text())
     check(wan(), "1G baseline failed")
-    saved = snapshot()
-    check(len(saved) == 151 and saved == snapshot())
-    print("preflight", len(saved))
-    pending.with_suffix(".tmp").write_text(json.dumps(saved))
     lock.touch(exist_ok=False)
     os.sync()
-    fd = os.open("/dev/watchdog1", os.O_WRONLY)
-    try:
-        check((wd / "state").read_text().strip() == "active")
-        pending.with_suffix(".tmp").rename(pending)
-        poll.write_text("2000\n")
-        check(poll.read_text().strip() == "2000")
+    with slow_poll():
+        saved = stable_snapshot()
+        check(state() == base, "baseline changed during snapshot")
+        pending.with_suffix(".tmp").write_text(json.dumps(saved))
+        with transition_watchdog():
+            check(poll.read_text().strip() == "2000")
+            pending.with_suffix(".tmp").rename(pending)
+            p.serdes_mode_set("sgmii25")
+            time.sleep(1)
+    time.sleep(6)
+    check(synced() and web(), "receiver or HTTPS failure")
+    for i in range(3):
+        check(synced() and ping())
         time.sleep(0.6)
-        p.serdes_mode_set("sgmii25")
-        time.sleep(1)
-        poll.write_text("100\n")
-        time.sleep(6)
-        os.write(fd, b".")
-        check(synced() and web(), "receiver or HTTPS failure")
-        os.write(fd, b".")
-        for i in range(3):
-            check(synced() and ping())
-            check(
-                state()[1] == 1
-                and state()[-1][2] == 0x10220010
-                and poll.read_text().strip() == "100"
-            )
-            os.write(fd, b".")
-            time.sleep(0.6)
-
-    finally:
-        os.write(fd, b"V")
-        os.close(fd)
     check(synced() and wan(), "WAN lost after transition")
     notify("READY=1\nSTATUS=2.5G clock and WAN verified")
     print("2G5_READY clock=2.5G receiver=locked WAN=up")
@@ -428,4 +499,5 @@ def main(action):
 
 
 if __name__ == "__main__":
+    p.load_profiles()
     main(sys.argv[1])
